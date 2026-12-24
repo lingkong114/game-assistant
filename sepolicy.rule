@@ -1,0 +1,8 @@
+allow vendor_hal_drm_widevine shell_data_file file { read open getattr map execute }
+allow vendor_hal_drm_widevine shell_data_file dir search
+allow hal_drm_default shell_data_file file { read open getattr map execute }
+allow hal_drm_default shell_data_file dir search
+allow hal_drm_widevine shell_data_file file { read open getattr map execute }
+allow hal_drm_widevine shell_data_file dir search
+allow mediadrmserver shell_data_file file { read open getattr map execute }
+allow mediadrmserver shell_data_file dir search
