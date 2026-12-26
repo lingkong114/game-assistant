@@ -54,6 +54,7 @@ while true; do
 
     if [ "$CLEAN_ENABLED" = "1" ]; then
         _cleared=0
+        _did_exit=0
         if [ -f "$GAMES" ]; then
             while IFS= read -r _p || [ -n "$_p" ]; do
                 case "$_p" in ''|'#'*) continue ;; esac
@@ -64,10 +65,12 @@ while true; do
                     if [ -f "$STATE/running/$_p" ]; then
                         cleanup_package "$_p"
                         rm -f "$STATE/running/$_p" 2>/dev/null
+                        _did_exit=1
                     fi
                 fi
             done < "$GAMES"
         fi
+        [ "$_did_exit" = "1" ] && cleanup_extra_paths
     elif [ "$_cleared" = "0" ]; then
         rm -f "$STATE"/running/* 2>/dev/null
         _cleared=1

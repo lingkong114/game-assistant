@@ -14,9 +14,17 @@
     adb: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="7" width="14" height="12" rx="4"/><path d="M8 7l-2-3M16 7l2-3"/><circle cx="9.5" cy="12" r=".7" fill="currentColor" stroke="none"/><circle cx="14.5" cy="12" r=".7" fill="currentColor" stroke="none"/><path d="M9 16h6"/></svg>',
     empty: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M7.5 7.5h9a4.5 4.5 0 014.4 5.4l-.7 3.2a2.6 2.6 0 01-4.5 1.2L14 15h-4l-1.7 2.3a2.6 2.6 0 01-4.5-1.2l-.7-3.2a4.5 4.5 0 014.4-5.4z"/></svg>'
   };
+  const PATH_TYPE_LABELS = { dir: '目录（删除目录本身）', file: '文件', link: '链接', missing: '不存在' };
+  const CLEAN_PATH_ERRORS = {
+    invalid_path: '路径无效，仅支持内部存储路径，且不能包含 .. 等非法路径',
+    exists: '该路径已在清理列表中',
+    not_found: '该路径不在清理列表中',
+    write_failed: '写入清理列表失败',
+    bad_cleanpaths_cmd: '后端不支持自定义清理路径'
+  };
   const state = {
     running: false, hb: -1, clean: true, adbBoot: true, adbOn: '0', adbd: 'stopped', adbErr: '',
-    device: null, games: [], apps: null,
+    device: null, games: [], apps: null, gamesLoaded: false, cleanPaths: [], cleanPathsBusy: false,
     ksuPm: !!(window.ksu && (typeof window.ksu.pm === 'function' || typeof window.ksu.listPackages === 'function')),
     pickerSelected: new Set(), currentTab: 'status',
     drm: {
@@ -29,6 +37,7 @@
   let drmTimer = null;
   let pickerSearchTimer = null;
   let appsLoading = null;
+  let gamesReqSeq = 0;
 
   function $(id) { return document.getElementById(id); }
   function esc(v) {
@@ -49,6 +58,21 @@
       const p = line.split('\t');
       return { pkg: p[0], label: p[1] || p[0], icon: p[2] || '' };
     });
+  }
+  function parseCleanPaths(text) {
+    return String(text || '').split(/\r?\n/).filter(function (line) { return line.length > 0; }).map(function (line) {
+      const i = line.lastIndexOf('\t');
+      const path = i >= 0 ? line.slice(0, i) : line;
+      const type = i >= 0 ? line.slice(i + 1).trim() : 'missing';
+      return { path: path, type: PATH_TYPE_LABELS[type] ? type : 'missing' };
+    }).filter(function (item) { return item.path.length > 0; });
+  }
+  function shellQuote(value) {
+    return "'" + String(value == null ? '' : value).replace(/'/g, "'\\''") + "'";
+  }
+  function cleanPathError(e) {
+    const msg = String((e && e.message) || '未知错误');
+    return CLEAN_PATH_ERRORS[msg] || msg;
   }
   function ksuExec(cmd, timeout) {
     timeout = timeout || 20000;
@@ -189,7 +213,7 @@
       <div class="logo">${ICONS.gamepad}</div>
       <div class="title-wrap">
         <h1>游戏助手</h1>
-        <div class="byline">v1 · 凌空</div>
+        <div class="byline">v2 · 凌空</div>
       </div>
     </div>
     <div class="top-meta">
@@ -201,13 +225,12 @@
   <main id="pages">
     <section class="page active" id="page-status">
       <div class="panel status-panel" id="statusPanel" data-running="0">
-        <div class="status-line">
-          <span class="status-dot"></span>
-          <div class="status-copy">
-            <div class="status-title" id="statusText">检测中</div>
-            <div class="status-sub" id="statusSub">正在读取服务状态</div>
-          </div>
+        <div class="guardian-head">
+          <div class="guardian-title">已选游戏</div>
+          <span class="pill guardian-badge" id="guardianBadge"><i></i><span>待选择</span></span>
         </div>
+        <div class="guardian-games" id="guardianGames"><div class="guardian-empty">未选择游戏</div></div>
+        <div class="status-sub" id="statusSub">正在读取服务状态</div>
       </div>
       <div class="section-title">设备信息</div>
       <div class="panel list-panel" id="deviceGrid">
@@ -238,6 +261,19 @@
         <span class="count" id="gameCount">0</span>
       </div>
       <div class="panel list-panel" id="gameList"></div>
+      <div class="section-head">
+        <div class="section-title">自定义清理路径</div>
+        <span class="count" id="cleanPathCount">0</span>
+      </div>
+      <div class="panel clean-path-panel">
+        <p class="clean-path-desc">检测到已选游戏关闭后和“立即清理”时执行；目录会连同目录本身一起删除，文件会删除；仅支持内部存储路径（/storage/emulated/0 与 /data/media/0，/sdcard 自动转换）。</p>
+        <div class="clean-path-form">
+          <input class="clean-path-input" id="cleanPathInput" type="text" placeholder="/storage/emulated/0/Documents" spellcheck="false" autocapitalize="off" autocomplete="off" aria-label="自定义清理路径">
+          <button class="btn btn-primary clean-path-add" id="cleanPathAdd" type="button">添加</button>
+        </div>
+        <div class="divider"></div>
+        <div class="clean-path-list" id="cleanPathList"></div>
+      </div>
     </section>
 
     <section class="page" id="page-drm">
@@ -310,7 +346,7 @@
       <div class="panel">
         <div class="setting-row"><div class="row-main"><div class="row-title">模块</div></div><span class="row-value">游戏助手</span></div>
         <div class="divider"></div>
-        <div class="setting-row"><div class="row-main"><div class="row-title">版本</div></div><span class="row-value">v1</span></div>
+        <div class="setting-row"><div class="row-main"><div class="row-title">版本</div></div><span class="row-value">v2</span></div>
         <div class="divider"></div>
         <div class="setting-row"><div class="row-main"><div class="row-title">作者</div></div><span class="row-value">凌空</span></div>
       </div>
@@ -351,14 +387,53 @@
     top.className = 'status-pill ' + (running ? 'good' : 'bad');
     top.querySelector('span').textContent = running ? '运行中' : '未运行';
   }
+  function updateGuardianBadge() {
+    const badge = $('guardianBadge');
+    if (!badge) return;
+    let tone = 'bad';
+    let text = '未运行';
+    if (state.running) {
+      if (state.games.length) { tone = 'good'; text = '守护中'; }
+      else { tone = 'warn'; text = '待选择'; }
+    }
+    badge.className = 'pill guardian-badge ' + tone;
+    const label = badge.querySelector('span');
+    if (label) label.textContent = text;
+  }
+  function renderGuardianGames() {
+    const wrap = $('guardianGames');
+    if (!wrap) return;
+    wrap.replaceChildren();
+    if (!state.games.length) {
+      const empty = document.createElement('div');
+      empty.className = 'guardian-empty';
+      empty.textContent = '未选择游戏';
+      wrap.appendChild(empty);
+    } else {
+      const frag = document.createDocumentFragment();
+      state.games.forEach(function (g) {
+        const item = document.createElement('div');
+        item.className = 'guardian-game';
+        const avatar = makeAvatar(g.label, g.pkg, g.icon);
+        const name = document.createElement('span');
+        name.className = 'guardian-name';
+        name.textContent = g.label || g.pkg;
+        name.title = g.label || g.pkg;
+        item.append(avatar, name);
+        frag.appendChild(item);
+      });
+      wrap.appendChild(frag);
+    }
+    updateGuardianBadge();
+  }
   function updateStatusUI() {
     const panel = $('statusPanel');
     panel.dataset.running = state.running ? '1' : '0';
-    $('statusText').textContent = state.running ? '运行中' : '未运行';
     $('statusSub').textContent = state.running
       ? '服务心跳 ' + (state.hb >= 0 ? state.hb + ' 秒前' : '正常')
       : '服务未响应，请检查模块是否启用';
     updateTopStatus(state.running);
+    updateGuardianBadge();
     $('adbBootSwitch').checked = !!state.adbBoot;
     const adbOn = state.adbOn === '1';
     const adbBadge = $('adbBadge');
@@ -403,30 +478,32 @@
   }
   function renderDevice() {
     const d = state.device || {};
+    const system = d.android
+      ? 'Android ' + d.android + (d.sdk ? ' · API ' + d.sdk : '')
+      : (d.sdk ? 'API ' + d.sdk : '-');
     const rows = [
-      ['设备名称', d.name || d.device || '-'],
-      ['Android 版本', d.android || '-'],
-      ['API 版本', d.sdk || '-'],
-      ['设备型号', d.model || '-'],
-      ['CPU 架构', d.arch || '-'],
-      ['内存信息', d.mem || '-'],
-      ['模块版本', d.module || 'v1'],
-      ['运行环境', [d.root, d.selinux].filter(Boolean).join(' · ') || '-'],
-      ['内核', d.kernel || '-']
+      ['设备', d.name || d.model || d.device || '-'],
+      ['系统', system],
+      ['运行环境', [d.root, d.selinux].filter(Boolean).join(' · ') || '-']
     ];
     $('deviceGrid').innerHTML = rows.map(function (r) {
-      const mono = r[0] === '内核' ? ' mono' : '';
-      return '<div class="setting-row"><span class="row-title">' + esc(r[0]) + '</span><span class="row-value' + mono + '">' + esc(r[1]) + '</span></div>';
+      return '<div class="setting-row device-row"><span class="row-title">' + esc(r[0]) + '</span><span class="row-value">' + esc(r[1]) + '</span></div>';
     }).join('');
   }
   async function loadGames() {
+    const seq = ++gamesReqSeq;
     try {
       const list = parseTSV(await shOut('sh ' + MOD + '/ctl.sh games', 12000));
+      if (seq !== gamesReqSeq) return;
       list.forEach(function (g) { if (state.ksuPm) g.icon = iconFor(g.pkg); });
       state.games = list;
+      state.gamesLoaded = true;
       renderGames();
+      renderGuardianGames();
     } catch (e) {
+      if (seq !== gamesReqSeq) return;
       $('gameList').replaceChildren(makeEmpty('读取已选游戏失败', e.message));
+      renderGuardianGames();
       toast('读取游戏列表失败：' + e.message, 'bad');
     }
   }
@@ -461,7 +538,111 @@
   async function loadClean() {
     await refreshStatus(true);
     $('cleanSwitch').checked = !!state.clean;
-    await loadGames();
+    await Promise.all([loadGames(), loadCleanPaths()]);
+  }
+  async function loadCleanPaths() {
+    const list = $('cleanPathList');
+    if (!list) return false;
+    try {
+      state.cleanPaths = parseCleanPaths(await shOut('sh ' + MOD + '/ctl.sh cleanpaths', 15000));
+      renderCleanPaths();
+      return true;
+    } catch (e) {
+      state.cleanPaths = [];
+      $('cleanPathCount').textContent = '—';
+      list.replaceChildren(makeEmpty('读取清理路径失败', e.message || '未知错误'));
+      return false;
+    }
+  }
+  function renderCleanPaths() {
+    const list = $('cleanPathList');
+    if (!list) return;
+    list.replaceChildren();
+    $('cleanPathCount').textContent = String(state.cleanPaths.length);
+    if (!state.cleanPaths.length) {
+      list.appendChild(makeEmpty('还没有自定义清理路径', '在上方输入内部存储路径，点击“添加”加入清理列表'));
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    state.cleanPaths.forEach(function (item) {
+      const row = document.createElement('div');
+      row.className = 'clean-path-row';
+      const main = document.createElement('div');
+      main.className = 'clean-path-main';
+      const value = document.createElement('code');
+      value.className = 'clean-path-value';
+      value.textContent = item.path;
+      value.title = item.path;
+      const meta = document.createElement('div');
+      meta.className = 'clean-path-meta';
+      const type = document.createElement('span');
+      const typeKey = PATH_TYPE_LABELS[item.type] ? item.type : 'missing';
+      type.className = 'clean-path-type ' + typeKey;
+      type.textContent = PATH_TYPE_LABELS[typeKey];
+      meta.appendChild(type);
+      main.append(value, meta);
+      const remove = document.createElement('button');
+      remove.className = 'clean-path-remove';
+      remove.type = 'button';
+      remove.title = '删除';
+      remove.setAttribute('aria-label', '删除 ' + item.path);
+      remove.textContent = '×';
+      remove.addEventListener('click', function () { removeCleanPath(item.path); });
+      row.append(main, remove);
+      frag.appendChild(row);
+    });
+    list.appendChild(frag);
+  }
+  function setCleanPathsBusy(busy) {
+    state.cleanPathsBusy = !!busy;
+    const input = $('cleanPathInput');
+    const add = $('cleanPathAdd');
+    if (input) input.disabled = !!busy;
+    if (add) add.disabled = !!busy;
+    document.querySelectorAll('#cleanPathList .clean-path-remove').forEach(function (b) { b.disabled = !!busy; });
+  }
+  function setCleanPathInputInvalid(invalid) {
+    const input = $('cleanPathInput');
+    if (!input) return;
+    input.classList.toggle('invalid', !!invalid);
+    input.setAttribute('aria-invalid', invalid ? 'true' : 'false');
+  }
+  async function addCleanPath() {
+    if (state.cleanPathsBusy) return;
+    const input = $('cleanPathInput');
+    const raw = input.value.trim();
+    if (!raw) {
+      setCleanPathInputInvalid(true);
+      toast('请输入要清理的路径', 'bad');
+      input.focus();
+      return;
+    }
+    setCleanPathInputInvalid(false);
+    setCleanPathsBusy(true);
+    try {
+      await shOut('sh ' + MOD + '/ctl.sh cleanpaths add ' + shellQuote(raw), 15000);
+      input.value = '';
+      const ok = await loadCleanPaths();
+      toast(ok ? '已添加清理路径' : '已添加，但列表刷新失败', ok ? 'good' : 'bad');
+    } catch (e) {
+      setCleanPathInputInvalid(true);
+      toast('添加失败：' + cleanPathError(e), 'bad');
+    } finally {
+      setCleanPathsBusy(false);
+    }
+  }
+  async function removeCleanPath(path) {
+    if (state.cleanPathsBusy) return;
+    setCleanPathsBusy(true);
+    try {
+      await shOut('sh ' + MOD + '/ctl.sh cleanpaths remove ' + shellQuote(path), 15000);
+      const ok = await loadCleanPaths();
+      toast(ok ? '已删除清理路径' : '已删除，但列表刷新失败', ok ? 'good' : 'bad');
+    } catch (e) {
+      toast('删除失败：' + cleanPathError(e), 'bad');
+    } finally {
+      setCleanPathsBusy(false);
+    }
   }
   async function saveGames(pkgs) {
     const safe = pkgs.filter(function (p) { return /^[A-Za-z0-9_.]+$/.test(p); });
@@ -773,6 +954,14 @@
         btn.querySelector('span').textContent = '立即清理';
       } finally { btn.disabled = false; }
     });
+    $('cleanPathAdd').addEventListener('click', addCleanPath);
+    $('cleanPathInput').addEventListener('keydown', function (ev) {
+      if (ev.key === 'Enter') {
+        ev.preventDefault();
+        addCleanPath();
+      }
+    });
+    $('cleanPathInput').addEventListener('input', function () { setCleanPathInputInvalid(false); });
     $('adbBootSwitch').addEventListener('change', async function () {
       const el = $('adbBootSwitch');
       const want = el.checked;
@@ -897,6 +1086,7 @@
     });
     if (tab === 'status') {
       refreshStatus();
+      if (!state.gamesLoaded) loadGames(); else renderGuardianGames();
       if (!state.device) loadDevice();
     } else if (tab === 'clean') {
       loadClean();
@@ -921,6 +1111,7 @@
         stopDrmTimer();
       } else {
         refreshStatus(true);
+        if (state.currentTab === 'status' && !state.gamesLoaded) loadGames();
         startStatusTimer();
         if (state.currentTab === 'drm') {
           loadDrm(true);

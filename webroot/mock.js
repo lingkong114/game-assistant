@@ -43,6 +43,89 @@
     games.length = 0;
     q.get('games').split(',').forEach(p => games.push(p));
   }
+  let cleanPaths = ['/storage/emulated/0/Documents'];
+  const cleanPathFixtures = {
+    '/storage/emulated/0/Documents': 'dir',
+    '/storage/emulated/0/Movie': 'dir',
+    '/storage/emulated/0/Download/demo.txt': 'file',
+    '/storage/emulated/0/Download/link': 'link',
+    '/data/media/0/foo': 'dir'
+  };
+  const cleanPathRoots = ['/storage/emulated/0', '/data/media/0'];
+  const normalizeCleanPath = (input) => {
+    let p = String(input == null ? '' : input).trim();
+    if (!p) return { err: '路径不能为空' };
+    if (p.charAt(0) !== '/') return { err: '仅支持绝对路径' };
+    if (/[\x00-\x1f\x7f]/.test(p)) return { err: '路径包含非法字符' };
+    if (p.indexOf('//') >= 0) return { err: '路径包含空段' };
+    if (p.length > 1 && p.endsWith('/')) p = p.slice(0, -1);
+    if (p === '/sdcard' || p.indexOf('/sdcard/') === 0) p = '/storage/emulated/0' + p.slice('/sdcard'.length);
+    let base = '';
+    cleanPathRoots.forEach(root => {
+      if (!base && (p === root || p.indexOf(root + '/') === 0)) base = root;
+    });
+    if (!base) return { err: '仅支持内部存储路径' };
+    if (p === base) return { err: '不能清理存储根目录' };
+    const rest = p.slice(base.length + 1);
+    const parts = rest.split('/');
+    if (!parts.length) return { err: '不能清理存储根目录' };
+    if (parts.some(seg => seg === '' || seg === '.' || seg === '..')) return { err: '路径包含非法片段' };
+    return { path: base + '/' + parts.join('/') };
+  };
+  const cleanPathType = (p) => cleanPathFixtures[p] || 'missing';
+  const cleanPathsOut = () => cleanPaths.map(p => p + '\t' + cleanPathType(p)).join('\n') + (cleanPaths.length ? '\n' : '');
+  const shellWords = (text) => {
+    const out = [];
+    let cur = '';
+    let has = false;
+    let quote = '';
+    const s = String(text || '');
+    for (let i = 0; i < s.length; i++) {
+      const ch = s[i];
+      if (quote === "'") {
+        if (ch === "'") quote = '';
+        else cur += ch;
+      } else if (quote === '"') {
+        if (ch === '"') quote = '';
+        else if (ch === '\\' && i + 1 < s.length && /["\\$`]/.test(s[i + 1])) cur += s[++i];
+        else cur += ch;
+      } else if (ch === "'" || ch === '"') {
+        quote = ch;
+        has = true;
+      } else if (ch === '\\') {
+        if (i + 1 < s.length) cur += s[++i];
+        has = true;
+      } else if (/\s/.test(ch)) {
+        if (has) { out.push(cur); cur = ''; has = false; }
+      } else {
+        cur += ch;
+        has = true;
+      }
+    }
+    if (has) out.push(cur);
+    return out;
+  };
+  const cleanPathsRespond = (c) => {
+    const marker = '/ctl.sh cleanpaths';
+    const idx = c.indexOf(marker);
+    const words = shellWords(c.slice(idx + marker.length));
+    if (!words.length || (words.length === 1 && words[0] === 'list')) return { out: cleanPathsOut() };
+    const action = words[0];
+    if (action === 'add' || action === 'remove') {
+      if (words.length !== 2) return { out: '', err: 'ERR:invalid_path', code: 1 };
+      const norm = normalizeCleanPath(words[1]);
+      if (norm.err) return { out: '', err: 'ERR:invalid_path', code: 1 };
+      if (action === 'add') {
+        if (cleanPaths.includes(norm.path)) return { out: '', err: 'ERR:exists', code: 1 };
+        cleanPaths.push(norm.path);
+      } else {
+        if (!cleanPaths.includes(norm.path)) return { out: '', err: 'ERR:not_found', code: 1 };
+        cleanPaths = cleanPaths.filter(p => p !== norm.path);
+      }
+      return { out: 'OK\n' };
+    }
+    return { out: '', err: 'ERR:bad_cleanpaths_cmd', code: 1 };
+  };
   let clean = true;
   let adbBoot = true;
   let adbOn = 0;
@@ -159,7 +242,7 @@
     'sdk=35',
     'arch=arm64-v8a',
     'mem=12.0 GB',
-    'module=v1',
+    'module=v2',
     'kernel=6.1.75-android15-8-g3f9c2b1',
     'root=KernelSU',
     'selinux=Enforcing'
@@ -167,6 +250,7 @@
   const respond = (cmd) => {
     const c = String(cmd || '');
     let m;
+    if (c.indexOf('/ctl.sh cleanpaths') >= 0) return cleanPathsRespond(c);
     if (c.indexOf('drmid_ctl.sh') >= 0) return drmRespond(c);
     if (c.indexOf('/ctl.sh apps') >= 0) return { out: tsv(apps) };
     if (c.indexOf('/ctl.sh games') >= 0) return { out: games.map(p => p + '\t' + labelOf(p)).join('\n') + '\n' };

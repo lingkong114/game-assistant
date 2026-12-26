@@ -3,7 +3,7 @@
 BASE=/data/adb/game_assistant
 MODPATH=${MODPATH:-$PWD}
 ui_print "******************************"
-ui_print "        游戏助手 v1"
+ui_print "        游戏助手 v2"
 ui_print "   清理 / ADB 自关 / DRM ID 伪装"
 ui_print "******************************"
 
@@ -15,6 +15,11 @@ case "$ABI" in
 esac
 
 mkdir -p "$BASE/state" "$BASE/drmid" 2>/dev/null
+if [ ! -e "$BASE/clean_paths.txt" ]; then
+    ( umask 077; printf '%s\n' '/storage/emulated/0/Documents' > "$BASE/clean_paths.txt" ) 2>/dev/null
+    chmod 0600 "$BASE/clean_paths.txt" 2>/dev/null
+    ui_print "- 已初始化默认自定义清理路径"
+fi
 if [ ! -f "$BASE/settings.conf" ]; then
     printf 'CLEAN_ENABLED=1\nADB_BOOT=1\nDRM_ENABLED=1\nDRM_SCHEME=\n' > "$BASE/settings.conf"
 fi

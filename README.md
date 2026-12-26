@@ -1,6 +1,6 @@
 # 游戏助手（Game Assistant）
 
-版本：v1  
+版本：v2  
 作者：凌空  
 模块 ID：`game_assistant`
 
@@ -8,8 +8,9 @@
 
 ## 首页运行状态
 
-- 显示模块服务运行状态：正常时为绿色“运行中”，异常时为红色“未运行”。
-- 显示设备名称、品牌、型号、Android 版本、API 版本、CPU 架构、内存、模块版本、Root 方案和 SELinux 状态。
+- 右上角显示模块服务运行状态：正常时为绿色“运行中”，异常时为红色“未运行”。
+- 首页守护卡片显示已选游戏的图标和昵称，并标记“守护中 / 待选择 / 未运行”。
+- 设备信息精简为设备、系统、运行环境 3 行。
 - 运行状态依据 `service.pid` 与心跳文件判断；设备信息读取系统属性、`/proc/meminfo` 和当前内核版本。
 - 首页可见时每 15 秒刷新一次，页面不可见时停止刷新。
 
@@ -23,13 +24,36 @@
   - `anr`、`tombstones`、`logd`、`update_engine`、`bootstat`、`perfprofd`
   - `vendor/logs`、`persist/log`
   - inotify 上限设置
+  - 自定义清理路径，默认包含 `/storage/emulated/0/Documents`
 - 触发方式：
-  - 开机后清理所有已选游戏
-  - 常驻服务每 2 秒检测游戏进程，单个游戏退出后清理
-  - WebUI 点击“立即清理”
-  - 执行 `/data/adb/game_assistant/global_clean.sh`
-  - 模块“操作”按钮：扫描游戏并执行全局清理
+  - 开机后清理所有已选游戏；启动阶段不触发自定义路径清理
+  - 常驻服务每 2 秒检测游戏进程，单个游戏退出后清理；同一轮检测到至少一个已选游戏退出时，额外清理一次自定义路径
+  - WebUI 点击“立即清理”（清理已选游戏、设备痕迹，并执行一次自定义路径清理；若 `games.txt` 尚未生成，则只执行自定义路径清理）
+  - 执行 `/data/adb/game_assistant/global_clean.sh`（同样会执行自定义路径清理）
+  - 模块“操作”按钮：扫描游戏并执行全局清理（同样会执行自定义路径清理）
   - 执行 `/data/adb/game_assistant/scan_game.sh` 更新游戏列表
+
+## 自定义清理路径
+
+清理页可查看、添加或删除额外要清理的目录和文件。清单保存在 `/data/adb/game_assistant/clean_paths.txt`，每行一个路径，权限为 `0600`；文件不存在时默认写入一行 `/storage/emulated/0/Documents`，已存在的文件（包括空文件）不会被重新填入默认值。
+
+- 仅允许 `/storage/emulated/0` 与 `/data/media/0` 下的条目；这两个根目录本身、`/`、空路径、相对路径、含 `.` / `..` 路径段、重复斜杠及换行/制表/控制字符的条目会被过滤，末尾斜杠会被去掉。
+- `/sdcard` 与 `/storage/self/primary`（及其子路径）会映射到 `/storage/emulated/0`，子路径的相对部分保持不变。
+- 清理前会校验真实路径（`readlink -f`）位于允许根内（兼容系统解析出的 canonical 根别名）；父目录经符号链接逃出允许根，或最终项真实路径越界时跳过。
+- 目录：清理时连同目录本身及全部内容（含隐藏项、子目录、文件）递归删除，不保留空目录；包括 `jya2` 在内的子目录不做特殊保留。
+- 文件与符号链接：文件删除该项本身；最终项是符号链接时只删除链接本身，不跟随链接目标，并校验父目录真实路径仍在允许根内。
+- 路径当前可以不存在，便于预先添加后由游戏或应用创建；清理时跳过不存在的项。日志只记录处理数量，不记录具体路径。
+- 添加会规范化并去重；删除按规范化后的路径精确匹配，删掉最后一项后保留空文件。
+- 命令：
+
+```sh
+sh /data/adb/modules/game_assistant/ctl.sh cleanpaths
+sh /data/adb/modules/game_assistant/ctl.sh cleanpaths list
+sh /data/adb/modules/game_assistant/ctl.sh cleanpaths add '/storage/emulated/0/Movies'
+sh /data/adb/modules/game_assistant/ctl.sh cleanpaths remove '/storage/emulated/0/Movies'
+```
+
+`list` 每行输出 `路径<TAB>类型`，类型为 `dir`、`file`、`link` 或 `missing`；添加和删除成功输出 `OK`，非法路径返回 `ERR:invalid_path`，重复添加返回 `ERR:exists`，删除不存在的条目返回 `ERR:not_found`，均以非零状态退出。
 
 ## 游戏选择
 
@@ -141,6 +165,7 @@ DRM_SCHEME=A
 ```text
 /data/adb/game_assistant/settings.conf
 /data/adb/game_assistant/games.txt
+/data/adb/game_assistant/clean_paths.txt
 /data/adb/game_assistant/target.txt
 /data/adb/game_assistant/external_pkg.txt
 /data/adb/game_assistant/app_labels.tsv

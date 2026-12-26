@@ -9,6 +9,7 @@ TARGET_FILE=$BASE/target.txt
 EXTERNAL_FILE=$BASE/external_pkg.txt
 LOG=$BASE/run.log
 APP_LABELS=$BASE/app_labels.tsv
+CLEAN_PATHS=$BASE/clean_paths.txt
 
 # DRMID（DRM ID 伪装）相关路径与属性。
 DRM_DATA=$BASE/drmid
@@ -19,6 +20,12 @@ DRM_SCRIPT=$DRM_BIN_DIR/DRMID.sh
 DRM_PROP=persist.vendor.wvid
 
 mkdir -p "$BASE" "$STATE" "$DRM_DATA" 2>/dev/null
+
+# 自定义清理路径：仅在文件不存在时写入默认 Documents；已存在（包括空文件）不重建。
+if [ ! -e "$CLEAN_PATHS" ]; then
+    ( umask 077; printf '%s\n' '/storage/emulated/0/Documents' > "$CLEAN_PATHS" ) 2>/dev/null
+    chmod 0600 "$CLEAN_PATHS" 2>/dev/null
+fi
 
 write_log() {
     printf '%s | %s\n' "$(date '+%F %T')" "$*" >> "$LOG" 2>/dev/null
@@ -76,6 +83,163 @@ hb_age() {
 
 valid_pkg() {
     case "$1" in ''|*[!A-Za-z0-9_.]*) return 1 ;; esac
+    return 0
+}
+
+# 规范化并校验自定义清理路径，成功时只向 stdout 输出规范化后的绝对路径。
+# 仅允许 /storage/emulated/0 与 /data/media/0 下的条目，不检查路径当前是否存在。
+normalize_clean_path() {
+    [ "$#" -eq 1 ] || return 1
+    _ncp_path=$1
+    [ -n "$_ncp_path" ] || return 1
+    case "$_ncp_path" in /*) ;; *) return 1 ;; esac
+
+    # 过滤换行、制表符、回车、DEL 等控制字符；tr 删除后的内容必须与原值完全一致。
+    _ncp_clean=$(printf '%s' "$_ncp_path" | LC_ALL=C tr -d '[:cntrl:]' 2>/dev/null) || return 1
+    [ "$_ncp_clean" = "$_ncp_path" ] || return 1
+    case "$_ncp_path" in *//*) return 1 ;; esac
+
+    _ncp_path=${_ncp_path%/}
+    [ -n "$_ncp_path" ] || return 1
+    case "$_ncp_path" in
+        /sdcard) _ncp_path=/storage/emulated/0 ;;
+        /sdcard/*) _ncp_path=/storage/emulated/0/${_ncp_path#/sdcard/} ;;
+        /storage/self/primary) _ncp_path=/storage/emulated/0 ;;
+        /storage/self/primary/*) _ncp_path=/storage/emulated/0/${_ncp_path#/storage/self/primary/} ;;
+    esac
+
+    _ncp_rest=${_ncp_path#/}
+    [ -n "$_ncp_rest" ] || return 1
+    while [ -n "$_ncp_rest" ]; do
+        _ncp_seg=${_ncp_rest%%/*}
+        case "$_ncp_seg" in ''|.|..) return 1 ;; esac
+        if [ "$_ncp_seg" = "$_ncp_rest" ]; then
+            _ncp_rest=""
+        else
+            _ncp_rest=${_ncp_rest#*/}
+        fi
+    done
+
+    case "$_ncp_path" in
+        /storage/emulated/0/*|/data/media/0/*) ;;
+        *) return 1 ;;
+    esac
+    printf '%s\n' "$_ncp_path"
+}
+
+# 真实路径（readlink -f 的结果）是否位于允许根或其 canonical 别名内；允许根本身用于父目录判断。
+cleanpath_within_roots() {
+    _cwr_path=$1
+    for _cwr_root in /storage/emulated/0 /data/media/0; do
+        _cwr_real=$(readlink -f "$_cwr_root" 2>/dev/null)
+        [ -n "$_cwr_real" ] || _cwr_real=$_cwr_root
+        case "$_cwr_path" in
+            "$_cwr_root"|"$_cwr_root"/*|"$_cwr_real"|"$_cwr_real"/*) return 0 ;;
+        esac
+    done
+    return 1
+}
+
+# 父目录解析后必须仍在允许根内，避免经符号链接逃出允许根。
+cleanpath_parent_in_roots() {
+    _cpp_parent=${1%/*}
+    _cpp_real=$(readlink -f "$_cpp_parent" 2>/dev/null) || return 1
+    [ -n "$_cpp_real" ] || return 1
+    cleanpath_within_roots "$_cpp_real"
+}
+
+# 输出已配置路径及类型：path<TAB>dir|file|link|missing。
+list_clean_paths() {
+    [ -f "$CLEAN_PATHS" ] || return 0
+    while IFS= read -r _lcp_line || [ -n "$_lcp_line" ]; do
+        case "$_lcp_line" in ''|'#'*) continue ;; esac
+        _lcp_norm=$(normalize_clean_path "$_lcp_line") || continue
+        [ -n "$_lcp_norm" ] || continue
+        if [ -L "$_lcp_norm" ]; then
+            _lcp_type=link
+        elif [ -d "$_lcp_norm" ]; then
+            _lcp_type=dir
+        elif [ -e "$_lcp_norm" ]; then
+            _lcp_type=file
+        else
+            _lcp_type=missing
+        fi
+        printf '%s\t%s\n' "$_lcp_norm" "$_lcp_type"
+    done < "$CLEAN_PATHS"
+}
+
+# 添加自定义清理路径：规范化、去重，追加并设为 0600。成功输出 OK。
+add_clean_path() {
+    [ "$#" -eq 1 ] || { printf 'ERR:invalid_path\n'; return 1; }
+    _acp_norm=$(normalize_clean_path "$1") || { printf 'ERR:invalid_path\n'; return 1; }
+    [ -n "$_acp_norm" ] || { printf 'ERR:invalid_path\n'; return 1; }
+    if [ -f "$CLEAN_PATHS" ]; then
+        while IFS= read -r _acp_line || [ -n "$_acp_line" ]; do
+            case "$_acp_line" in ''|'#'*) continue ;; esac
+            _acp_cur=$(normalize_clean_path "$_acp_line") || continue
+            if [ "$_acp_cur" = "$_acp_norm" ]; then
+                printf 'ERR:exists\n'
+                return 1
+            fi
+        done < "$CLEAN_PATHS"
+    fi
+    if ! (
+        umask 077
+        if [ -s "$CLEAN_PATHS" ] && [ -n "$(tail -c 1 "$CLEAN_PATHS" 2>/dev/null)" ]; then
+            printf '\n'
+        fi
+        printf '%s\n' "$_acp_norm"
+    ) >> "$CLEAN_PATHS" 2>/dev/null; then
+        printf 'ERR:write_failed\n'
+        return 1
+    fi
+    chmod 0600 "$CLEAN_PATHS" 2>/dev/null
+    printf 'OK\n'
+    return 0
+}
+
+# 删除自定义清理路径：规范化后按行精确匹配，保留空文件。成功输出 OK。
+remove_clean_path() {
+    [ "$#" -eq 1 ] || { printf 'ERR:invalid_path\n'; return 1; }
+    _rcp_norm=$(normalize_clean_path "$1") || { printf 'ERR:invalid_path\n'; return 1; }
+    [ -n "$_rcp_norm" ] || { printf 'ERR:invalid_path\n'; return 1; }
+    [ -f "$CLEAN_PATHS" ] || { printf 'ERR:not_found\n'; return 1; }
+
+    _rcp_tmp="$CLEAN_PATHS.tmp.$$"
+    _rcp_found=0
+    _rcp_write_ok=1
+    if ! ( umask 077; : > "$_rcp_tmp" ) 2>/dev/null; then
+        printf 'ERR:write_failed\n'
+        return 1
+    fi
+    while IFS= read -r _rcp_line || [ -n "$_rcp_line" ]; do
+        case "$_rcp_line" in ''|'#'*)
+            printf '%s\n' "$_rcp_line" >> "$_rcp_tmp" 2>/dev/null || _rcp_write_ok=0
+            continue
+            ;;
+        esac
+        _rcp_cur=$(normalize_clean_path "$_rcp_line") || {
+            printf '%s\n' "$_rcp_line" >> "$_rcp_tmp" 2>/dev/null || _rcp_write_ok=0
+            continue
+        }
+        if [ "$_rcp_cur" = "$_rcp_norm" ]; then
+            _rcp_found=1
+        else
+            printf '%s\n' "$_rcp_line" >> "$_rcp_tmp" 2>/dev/null || _rcp_write_ok=0
+        fi
+    done < "$CLEAN_PATHS"
+    if [ "$_rcp_found" -eq 0 ]; then
+        rm -f "$_rcp_tmp" 2>/dev/null
+        printf 'ERR:not_found\n'
+        return 1
+    fi
+    if [ "$_rcp_write_ok" != "1" ] || ! chmod 0600 "$_rcp_tmp" 2>/dev/null || ! mv -f "$_rcp_tmp" "$CLEAN_PATHS" 2>/dev/null; then
+        rm -f "$_rcp_tmp" 2>/dev/null
+        printf 'ERR:write_failed\n'
+        return 1
+    fi
+    chmod 0600 "$CLEAN_PATHS" 2>/dev/null
+    printf 'OK\n'
     return 0
 }
 
@@ -166,6 +330,62 @@ games_list() {
     done < "$GAMES"
 }
 
+# 清理自定义路径：目录连同目录自身递归删除，文件/符号链接删除项本身，不存在跳过。
+# 仅处理真实路径位于允许根内的项；最终项是符号链接时只删除链接本身，不跟随链接目标。
+# 日志只记录处理数量，不记录具体用户路径。
+cleanup_extra_paths() {
+    _cept_dirs=0
+    _cept_files=0
+    _cept_links=0
+    _cept_missing=0
+    _cept_skipped=0
+    if [ -f "$CLEAN_PATHS" ]; then
+        while IFS= read -r _cept_line || [ -n "$_cept_line" ]; do
+            case "$_cept_line" in ''|'#'*) continue ;; esac
+            _cept_path=$(normalize_clean_path "$_cept_line") || {
+                _cept_skipped=$((_cept_skipped + 1))
+                continue
+            }
+            if [ -L "$_cept_path" ]; then
+                if ! cleanpath_parent_in_roots "$_cept_path"; then
+                    _cept_skipped=$((_cept_skipped + 1))
+                    continue
+                fi
+                if rm -f "$_cept_path" 2>/dev/null; then
+                    _cept_links=$((_cept_links + 1))
+                else
+                    _cept_skipped=$((_cept_skipped + 1))
+                fi
+            elif [ -d "$_cept_path" ]; then
+                _cept_real=$(readlink -f "$_cept_path" 2>/dev/null) || _cept_real=""
+                if ! cleanpath_parent_in_roots "$_cept_path" || [ -z "$_cept_real" ] || ! cleanpath_within_roots "$_cept_real"; then
+                    _cept_skipped=$((_cept_skipped + 1))
+                    continue
+                fi
+                if rm -rf "$_cept_path" 2>/dev/null; then
+                    _cept_dirs=$((_cept_dirs + 1))
+                else
+                    _cept_skipped=$((_cept_skipped + 1))
+                fi
+            elif [ -e "$_cept_path" ]; then
+                _cept_real=$(readlink -f "$_cept_path" 2>/dev/null) || _cept_real=""
+                if ! cleanpath_parent_in_roots "$_cept_path" || [ -z "$_cept_real" ] || ! cleanpath_within_roots "$_cept_real"; then
+                    _cept_skipped=$((_cept_skipped + 1))
+                    continue
+                fi
+                if rm -f "$_cept_path" 2>/dev/null; then
+                    _cept_files=$((_cept_files + 1))
+                else
+                    _cept_skipped=$((_cept_skipped + 1))
+                fi
+            else
+                _cept_missing=$((_cept_missing + 1))
+            fi
+        done < "$CLEAN_PATHS"
+    fi
+    write_log "EXTRA_CLEAN 完成：目录 $_cept_dirs，文件 $_cept_files，链接 $_cept_links，缺失 $_cept_missing，跳过 $_cept_skipped"
+}
+
 cleanup_ano_tmp() {
     _pkg=$1
     [ -z "$_pkg" ] && return
@@ -231,7 +451,11 @@ cleanup_all_games() {
 
 # 对应原 global_clean.sh：所有选中游戏清缓存，系统痕迹最后统一清一次。
 global_clean_selected() {
-    [ -f "$GAMES" ] || return 0
+    if [ ! -f "$GAMES" ]; then
+        write_log "GLOBAL_CLEAN 未找到游戏列表，仅执行自定义路径清理"
+        cleanup_extra_paths
+        return 0
+    fi
     _n=0
     while IFS= read -r _p || [ -n "$_p" ]; do
         case "$_p" in ''|'#'*) continue ;; esac
@@ -241,6 +465,7 @@ global_clean_selected() {
     done < "$GAMES"
     wipe_device_trace
     write_log "GLOBAL_CLEAN 批量完成，共 $_n 个游戏"
+    cleanup_extra_paths
 }
 
 module_version() {

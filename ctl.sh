@@ -119,6 +119,23 @@ case "$cmd" in
         global_clean_selected
         echo OK
         ;;
+    cleanpaths)
+        case "$1" in
+            ''|list)
+                list_clean_paths
+                ;;
+            add)
+                add_clean_path "$2" || exit 1
+                ;;
+            remove)
+                remove_clean_path "$2" || exit 1
+                ;;
+            *)
+                echo "ERR:bad_cleanpaths_cmd"
+                exit 1
+                ;;
+        esac
+        ;;
     adbnow)
         if adb_off; then
             echo OK
